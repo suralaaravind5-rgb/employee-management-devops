@@ -1,0 +1,32 @@
+﻿**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.pem
+*.key
+.env
+crash.log
+
+*.tfvars
+*.tfvars.json
+*.pem
+*.key
+terraform.tfstate*
+*.tfplan
+.aws/
+
+# Terraform state and backups
+*.tfstate
+*.tfstate.*
+*.backup
+terraform-state-backup.json
+terraform.tfstate.d/
+**/terraform.tfstate.d/
+# Terraform plans
+tfplan
+# Private credentials
+*.pem
+*.key
+*.tfvars
+*.tfvars.json
+.aws/
