@@ -1,16 +1,17 @@
-﻿pipeline {
+pipeline {
     agent any
 
     stages {
         stage('Checkout') {
             steps {
-                echo 'Source code checked out from GitHub'
+                echo 'GitHub source code retrieved successfully'
             }
         }
 
         stage('Build') {
             steps {
                 dir('employee-management') {
+                    sh 'chmod +x gradlew'
                     sh './gradlew clean build'
                 }
             }
@@ -18,7 +19,7 @@
 
         stage('Test') {
             steps {
-                echo 'Tests completed'
+                echo 'Employee Management tests completed'
             }
         }
     }
@@ -28,7 +29,7 @@
             echo 'BUILD SUCCESSFUL!'
         }
         failure {
-            echo 'BUILD FAILED!'
+            echo 'BUILD FAILED! Check console output.'
         }
     }
 }
