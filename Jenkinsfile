@@ -1,4 +1,5 @@
 
+
 pipeline {
     agent any
 
@@ -9,7 +10,6 @@ pipeline {
     }
 
     stages {
-
         stage('Checkout') {
             steps {
                 echo 'Source code is available in Jenkins workspace'
@@ -37,7 +37,7 @@ pipeline {
 
         stage('Quality Gate') {
             steps {
-                timeout(time: 10, unit: 'MINUTES') {
+                timeout(time: 5, unit: 'MINUTES') {
                     waitForQualityGate abortPipeline: true
                 }
             }
@@ -85,7 +85,7 @@ pipeline {
 
     post {
         success {
-            echo 'BUILD, SONARQUBE AND DEPLOYMENT SUCCESSFUL!'
+            echo 'BUILD AND DEPLOYMENT SUCCESSFUL!'
         }
 
         failure {
@@ -93,3 +93,4 @@ pipeline {
         }
     }
 }
+
