@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -8,6 +9,7 @@ pipeline {
     }
 
     stages {
+
         stage('Checkout') {
             steps {
                 echo 'Source code is available in Jenkins workspace'
@@ -19,6 +21,24 @@ pipeline {
                 dir('employee-management') {
                     sh 'chmod +x gradlew'
                     sh './gradlew clean build --no-daemon --max-workers=1'
+                }
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                dir('employee-management') {
+                    withSonarQubeEnv('SonarQube') {
+                        sh './gradlew sonar --no-daemon --max-workers=1'
+                    }
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                timeout(time: 10, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
                 }
             }
         }
@@ -65,7 +85,7 @@ pipeline {
 
     post {
         success {
-            echo 'BUILD AND DEPLOYMENT SUCCESSFUL!'
+            echo 'BUILD, SONARQUBE AND DEPLOYMENT SUCCESSFUL!'
         }
 
         failure {
