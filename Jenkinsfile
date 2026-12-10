@@ -1,41 +1,75 @@
-
 pipeline {
     agent any
 
     environment {
         JAVA_HOME = '/usr/lib/jvm/java-21-amazon-corretto.x86_64'
         PATH = "${JAVA_HOME}/bin:${PATH}"
+        IMAGE_NAME = 'employee-management'
     }
 
     stages {
         stage('Checkout') {
             steps {
-                echo 'GitHub source code retrieved successfully'
+                echo 'Source code is available in Jenkins workspace'
             }
         }
 
-        stage('Build') {
+        stage('Build and Test') {
             steps {
                 dir('employee-management') {
                     sh 'chmod +x gradlew'
-                    sh './gradlew build --no-daemon --max-workers=1'
+                    sh './gradlew clean build --no-daemon --max-workers=1'
                 }
             }
         }
 
-        stage('Test') {
+        stage('Docker Build') {
             steps {
-                echo 'Tests are executed as part of Gradle build'
+                dir('employee-management') {
+                    sh 'docker build -t ${IMAGE_NAME}:${BUILD_NUMBER} .'
+                }
+            }
+        }
+
+        stage('Deploy') {
+            steps {
+                sh '''
+                    docker rm -f employee-management-new || true
+
+                    docker run -d \
+                        --name employee-management-new \
+                        -p 8082:8081 \
+                        employee-management:${BUILD_NUMBER}
+
+                    for i in $(seq 1 30); do
+                        if curl -fsS http://localhost:8082/actuator/health; then
+                            echo "New application is healthy"
+
+                            docker rm -f employee-management || true
+                            docker rename employee-management-new employee-management
+
+                            exit 0
+                        fi
+
+                        sleep 5
+                    done
+
+                    echo "New application failed health check"
+                    docker logs employee-management-new
+                    docker rm -f employee-management-new
+                    exit 1
+                '''
             }
         }
     }
 
     post {
         success {
-            echo 'BUILD SUCCESSFUL!'
+            echo 'BUILD AND DEPLOYMENT SUCCESSFUL!'
         }
+
         failure {
-            echo 'BUILD FAILED! Check console output.'
+            echo 'PIPELINE FAILED! Check console output.'
         }
     }
 }
