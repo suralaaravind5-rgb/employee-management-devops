@@ -1,5 +1,4 @@
-
-
+```groovy
 pipeline {
     agent any
 
@@ -51,6 +50,20 @@ pipeline {
             }
         }
 
+        stage('Trivy Image Scan') {
+            steps {
+                sh '''
+                    echo "Scanning Docker image with Trivy..."
+
+                    trivy image \
+                        --scanners vuln \
+                        --severity HIGH,CRITICAL \
+                        --exit-code 1 \
+                        ${IMAGE_NAME}:${BUILD_NUMBER}
+                '''
+            }
+        }
+
         stage('Deploy') {
             steps {
                 sh '''
@@ -93,4 +106,5 @@ pipeline {
         }
     }
 }
+```
 
