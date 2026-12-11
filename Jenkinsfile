@@ -52,15 +52,29 @@ pipeline {
 
         stage('Trivy Image Scan') {
             steps {
-                sh '''
-                    echo "Scanning Docker image with Trivy..."
+                withEnv(['TMPDIR=/var/cache/trivy-tmp']) {
+                    sh '''
+                        echo "Starting Trivy vulnerability scan..."
 
-                    trivy image \
-                        --scanners vuln \
-                        --severity HIGH,CRITICAL \
-                        --exit-code 1 \
-                        ${IMAGE_NAME}:${BUILD_NUMBER}
-                '''
+                        mkdir -p "$TMPDIR"
+
+                        if [ ! -w "$TMPDIR" ]; then
+                            echo "ERROR: Trivy temporary directory is not writable"
+                            exit 1
+                        fi
+
+                        echo "Temporary directory: $TMPDIR"
+                        df -h "$TMPDIR"
+
+                        trivy image \
+                            --scanners vuln \
+                            --severity HIGH,CRITICAL \
+                            --exit-code 1 \
+                            ${IMAGE_NAME}:${BUILD_NUMBER}
+
+                        echo "Trivy scan completed successfully!"
+                    '''
+                }
             }
         }
 
@@ -79,6 +93,7 @@ pipeline {
                             echo "New application is healthy"
 
                             docker rm -f employee-management || true
+
                             docker rename employee-management-new employee-management
 
                             exit 0
@@ -104,6 +119,11 @@ pipeline {
         failure {
             echo 'PIPELINE FAILED! Check console output.'
         }
+
+        always {
+            echo 'Pipeline execution completed.'
+        }
     }
 }
+
 
