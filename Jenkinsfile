@@ -129,8 +129,6 @@ pipeline {
 
                     echo "Checking EKS connection..."
 
-                    kubectl get nodes
-
                     echo "Deploying new application image..."
 
                     kubectl set image \
