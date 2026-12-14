@@ -1,7 +1,10 @@
 
-
 pipeline {
     agent any
+
+    options {
+        timestamps()
+    }
 
     environment {
         JAVA_HOME = '/usr/lib/jvm/java-21-amazon-corretto.x86_64'
@@ -11,11 +14,18 @@ pipeline {
 
         AWS_REGION = 'ap-southeast-2'
         AWS_ACCOUNT_ID = '314832971986'
+
         ECR_REGISTRY = '314832971986.dkr.ecr.ap-southeast-2.amazonaws.com'
         ECR_REPOSITORY = 'employee-management'
+
+        EKS_CLUSTER = 'employee-management-eks'
+        K8S_NAMESPACE = 'default'
+        K8S_DEPLOYMENT = 'employee-management'
+        K8S_CONTAINER = 'employee-management'
     }
 
     stages {
+
         stage('Checkout') {
             steps {
                 echo 'Source code is available in Jenkins workspace'
@@ -52,7 +62,10 @@ pipeline {
         stage('Docker Build') {
             steps {
                 dir('employee-management') {
-                    sh 'docker build -t ${IMAGE_NAME}:${BUILD_NUMBER} .'
+                    sh '''
+                        docker build \
+                            -t ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER} .
+                    '''
                 }
             }
         }
@@ -76,7 +89,7 @@ pipeline {
                             --scanners vuln \
                             --severity HIGH,CRITICAL \
                             --exit-code 1 \
-                            ${IMAGE_NAME}:${BUILD_NUMBER}
+                            ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
 
                         echo "Trivy scan completed successfully!"
                     '''
@@ -84,10 +97,10 @@ pipeline {
             }
         }
 
-        stage('Push to Amazon ECR') {
+        stage('Push Image to Amazon ECR') {
             steps {
                 sh '''
-                    echo "Authenticating with Amazon ECR..."
+                    echo "Logging in to Amazon ECR..."
 
                     aws ecr get-login-password \
                         --region ${AWS_REGION} | \
@@ -95,93 +108,74 @@ pipeline {
                         --username AWS \
                         --password-stdin ${ECR_REGISTRY}
 
-                    echo "Tagging Docker image..."
-
-                    docker tag \
-                        ${IMAGE_NAME}:${BUILD_NUMBER} \
-                        ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
-
-                    echo "Pushing image to Amazon ECR..."
+                    echo "Pushing Docker image to ECR..."
 
                     docker push \
                         ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
 
-                    echo "ECR image push completed successfully!"
-                    echo "Image: ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}"
+                    echo "Image pushed successfully!"
                 '''
             }
         }
 
-        stage('Deploy') {
+        stage('Deploy to Amazon EKS') {
             steps {
                 sh '''
-                    echo "Starting safe deployment..."
+                    echo "Updating kubeconfig..."
 
-                    docker rm -f employee-management-new || true
-                    docker rm -f employee-management-rollback || true
+                    aws eks update-kubeconfig \
+                        --region ${AWS_REGION} \
+                        --name ${EKS_CLUSTER}
 
-                    OLD_CONTAINER_EXISTS=false
+                    echo "Checking EKS connection..."
 
-                    if docker container inspect employee-management >/dev/null 2>&1; then
-                        echo "Preserving existing application..."
+                    kubectl get nodes
 
-                        docker rename employee-management employee-management-rollback
-                        docker stop employee-management-rollback || true
+                    echo "Deploying new application image..."
 
-                        OLD_CONTAINER_EXISTS=true
-                    fi
+                    kubectl set image \
+                        deployment/${K8S_DEPLOYMENT} \
+                        ${K8S_CONTAINER}=${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER} \
+                        -n ${K8S_NAMESPACE}
 
-                    echo "Starting new application..."
+                    echo "Waiting for Kubernetes rollout..."
 
-                    if ! docker run -d \
-                        --name employee-management-new \
-                        -p 8082:8081 \
-                        ${IMAGE_NAME}:${BUILD_NUMBER}; then
+                    kubectl rollout status \
+                        deployment/${K8S_DEPLOYMENT} \
+                        -n ${K8S_NAMESPACE} \
+                        --timeout=300s
 
-                        echo "New container failed to start"
+                    echo "EKS deployment completed successfully!"
+                '''
+            }
+        }
 
-                        if [ "$OLD_CONTAINER_EXISTS" = true ]; then
-                            docker rename employee-management-rollback employee-management
-                            docker start employee-management
-                        fi
+        stage('Verify Kubernetes Deployment') {
+            steps {
+                sh '''
+                    echo "========== DEPLOYMENT STATUS =========="
 
-                        exit 1
-                    fi
+                    kubectl get deployment ${K8S_DEPLOYMENT} \
+                        -n ${K8S_NAMESPACE}
 
-                    echo "Checking application health..."
+                    echo "========== POD STATUS =========="
 
-                    for i in $(seq 1 30); do
-                        if curl -fsS http://localhost:8082/actuator/health; then
+                    kubectl get pods \
+                        -n ${K8S_NAMESPACE} \
+                        -o wide
 
-                            echo "New application is healthy!"
+                    echo "========== SERVICE STATUS =========="
 
-                            docker rename employee-management-new employee-management
+                    kubectl get service \
+                        -n ${K8S_NAMESPACE}
 
-                            if [ "$OLD_CONTAINER_EXISTS" = true ]; then
-                                docker rm -f employee-management-rollback || true
-                            fi
+                    echo "========== RUNNING IMAGE =========="
 
-                            echo "Deployment completed successfully!"
-                            exit 0
-                        fi
+                    kubectl get deployment ${K8S_DEPLOYMENT} \
+                        -n ${K8S_NAMESPACE} \
+                        -o jsonpath="{.spec.template.spec.containers[0].image}"
 
-                        echo "Waiting for application... attempt $i/30"
-                        sleep 5
-                    done
-
-                    echo "New application failed health check"
-
-                    docker logs employee-management-new || true
-                    docker rm -f employee-management-new || true
-
-                    if [ "$OLD_CONTAINER_EXISTS" = true ]; then
-                        echo "Rolling back to previous application..."
-
-                        docker rename employee-management-rollback employee-management
-                        docker start employee-management
-                    fi
-
-                    exit 1
+                    echo ""
                 '''
             }
         }
@@ -189,11 +183,11 @@ pipeline {
 
     post {
         success {
-            echo 'BUILD AND DEPLOYMENT SUCCESSFUL!'
+            echo 'BUILD, SECURITY SCAN, ECR PUSH AND EKS DEPLOYMENT SUCCESSFUL!'
         }
 
         failure {
-            echo 'PIPELINE FAILED! Check console output.'
+            echo 'PIPELINE FAILED! Check Jenkins console output.'
         }
 
         always {
@@ -201,6 +195,7 @@ pipeline {
         }
     }
 }
+
 
 
 
