@@ -16,7 +16,7 @@ spec:
     spec:
       containers:
         - name: department-service
-          image: 314832971986.dkr.ecr.ap-southeast-2.amazonaws.com/department-service:897aedf
+          image: 314832971986.dkr.ecr.ap-southeast-2.amazonaws.com/department-service:build-12
           imagePullPolicy: Always
           ports:
             - containerPort: 8082
