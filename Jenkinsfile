@@ -2,13 +2,30 @@
 pipeline {
     agent any
 
+    options {
+        timestamps()
+    }
+
     environment {
         JAVA_HOME = '/usr/lib/jvm/java-21-amazon-corretto.x86_64'
         PATH = "${JAVA_HOME}/bin:${PATH}"
+
         IMAGE_NAME = 'employee-management'
+
+        AWS_REGION = 'ap-southeast-2'
+        AWS_ACCOUNT_ID = '314832971986'
+
+        ECR_REGISTRY = '314832971986.dkr.ecr.ap-southeast-2.amazonaws.com'
+        ECR_REPOSITORY = 'employee-management'
+
+        EKS_CLUSTER = 'employee-management-eks'
+        K8S_NAMESPACE = 'default'
+        K8S_DEPLOYMENT = 'employee-management'
+        K8S_CONTAINER = 'employee-management'
     }
 
     stages {
+
         stage('Checkout') {
             steps {
                 echo 'Source code is available in Jenkins workspace'
@@ -45,7 +62,10 @@ pipeline {
         stage('Docker Build') {
             steps {
                 dir('employee-management') {
-                    sh 'docker build -t ${IMAGE_NAME}:${BUILD_NUMBER} .'
+                    sh '''
+                        docker build \
+                            -t ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER} .
+                    '''
                 }
             }
         }
@@ -63,14 +83,13 @@ pipeline {
                             exit 1
                         fi
 
-                        echo "Temporary directory: $TMPDIR"
                         df -h "$TMPDIR"
 
                         trivy image \
                             --scanners vuln \
                             --severity HIGH,CRITICAL \
                             --exit-code 1 \
-                            ${IMAGE_NAME}:${BUILD_NUMBER}
+                            ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
 
                         echo "Trivy scan completed successfully!"
                     '''
@@ -78,34 +97,83 @@ pipeline {
             }
         }
 
-        stage('Deploy') {
+        stage('Push Image to Amazon ECR') {
             steps {
                 sh '''
-                    docker rm -f employee-management-new || true
+                    echo "Logging in to Amazon ECR..."
 
-                    docker run -d \
-                        --name employee-management-new \
-                        -p 8082:8081 \
-                        employee-management:${BUILD_NUMBER}
+                    aws ecr get-login-password \
+                        --region ${AWS_REGION} | \
+                        docker login \
+                        --username AWS \
+                        --password-stdin ${ECR_REGISTRY}
 
-                    for i in $(seq 1 30); do
-                        if curl -fsS http://localhost:8082/actuator/health; then
-                            echo "New application is healthy"
+                    echo "Pushing Docker image to ECR..."
 
-                            docker rm -f employee-management || true
+                    docker push \
+                        ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
 
-                            docker rename employee-management-new employee-management
+                    echo "Image pushed successfully!"
+                '''
+            }
+        }
 
-                            exit 0
-                        fi
+        stage('Deploy to Amazon EKS') {
+            steps {
+                sh '''
+                    echo "Updating kubeconfig..."
 
-                        sleep 5
-                    done
+                    aws eks update-kubeconfig \
+                        --region ${AWS_REGION} \
+                        --name ${EKS_CLUSTER}
 
-                    echo "New application failed health check"
-                    docker logs employee-management-new
-                    docker rm -f employee-management-new
-                    exit 1
+                    echo "Checking EKS connection..."
+
+                    echo "Deploying new application image..."
+
+                    kubectl set image \
+                        deployment/${K8S_DEPLOYMENT} \
+                        ${K8S_CONTAINER}=${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER} \
+                        -n ${K8S_NAMESPACE}
+
+                    echo "Waiting for Kubernetes rollout..."
+
+                    kubectl rollout status \
+                        deployment/${K8S_DEPLOYMENT} \
+                        -n ${K8S_NAMESPACE} \
+                        --timeout=300s
+
+                    echo "EKS deployment completed successfully!"
+                '''
+            }
+        }
+
+        stage('Verify Kubernetes Deployment') {
+            steps {
+                sh '''
+                    echo "========== DEPLOYMENT STATUS =========="
+
+                    kubectl get deployment ${K8S_DEPLOYMENT} \
+                        -n ${K8S_NAMESPACE}
+
+                    echo "========== POD STATUS =========="
+
+                    kubectl get pods \
+                        -n ${K8S_NAMESPACE} \
+                        -o wide
+
+                    echo "========== SERVICE STATUS =========="
+
+                    kubectl get service \
+                        -n ${K8S_NAMESPACE}
+
+                    echo "========== RUNNING IMAGE =========="
+
+                    kubectl get deployment ${K8S_DEPLOYMENT} \
+                        -n ${K8S_NAMESPACE} \
+                        -o jsonpath="{.spec.template.spec.containers[0].image}"
+
+                    echo ""
                 '''
             }
         }
@@ -113,11 +181,11 @@ pipeline {
 
     post {
         success {
-            echo 'BUILD AND DEPLOYMENT SUCCESSFUL!'
+            echo 'BUILD, SECURITY SCAN, ECR PUSH AND EKS DEPLOYMENT SUCCESSFUL!'
         }
 
         failure {
-            echo 'PIPELINE FAILED! Check console output.'
+            echo 'PIPELINE FAILED! Check Jenkins console output.'
         }
 
         always {
@@ -125,5 +193,8 @@ pipeline {
         }
     }
 }
+
+
+
 
 
