@@ -1,5 +1,9 @@
-.gradle
 .git
+.gradle
 .idea
-*.iml
+.vscode
 .sonar
+*.log
+*.log.err
+*.tmp
+.DS_Store

@@ -30,3 +30,21 @@ tfplan
 *.tfvars
 *.tfvars.json
 .aws/
+
+# Gradle generated files
+**/.gradle/
+**/build/
+
+# Application logs
+*.log
+*.log.*
+*.log.err
+
+# IDE and temporary files
+**/.idea/
+**/.vscode/
+*.tmp
+
+# Docker and environment files
+.env
+.env.*
