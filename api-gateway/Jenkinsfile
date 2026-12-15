@@ -1,0 +1,206 @@
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+    }
+
+    environment {
+        JAVA_HOME = '/usr/lib/jvm/java-21-amazon-corretto.x86_64'
+        PATH = "${JAVA_HOME}/bin:${PATH}"
+
+        AWS_REGION = 'ap-southeast-2'
+        AWS_ACCOUNT_ID = '314832971986'
+        ECR_REGISTRY = '314832971986.dkr.ecr.ap-southeast-2.amazonaws.com'
+        ECR_REPOSITORY = 'api-gateway'
+
+        EKS_CLUSTER = 'employee-management-eks'
+        K8S_NAMESPACE = 'default'
+        K8S_DEPLOYMENT = 'api-gateway'
+        K8S_CONTAINER = 'api-gateway'
+
+        IMAGE_TAG = "build-${BUILD_NUMBER}"
+        IMAGE_URI = "314832971986.dkr.ecr.ap-southeast-2.amazonaws.com/api-gateway:build-${BUILD_NUMBER}"
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                echo 'API Gateway source code checked out.'
+                sh 'git rev-parse HEAD'
+            }
+        }
+
+        stage('Build and Test') {
+            steps {
+                dir('api-gateway') {
+                    sh 'chmod +x gradlew'
+                    sh './gradlew clean build --no-daemon --max-workers=1'
+                }
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                dir('api-gateway') {
+                    withSonarQubeEnv('SonarQube') {
+                        sh './gradlew sonar --no-daemon --max-workers=1'
+                    }
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                dir('api-gateway') {
+                    sh '''
+                        docker build -t ${IMAGE_URI} .
+                    '''
+                }
+            }
+        }
+
+        stage('Trivy Image Scan') {
+            steps {
+                withEnv(['TMPDIR=/var/cache/trivy-tmp']) {
+                    sh '''
+                        mkdir -p "$TMPDIR"
+                        df -h "$TMPDIR"
+
+                        trivy image \
+                            --scanners vuln \
+                            --severity HIGH,CRITICAL \
+                            --exit-code 1 \
+                            ${IMAGE_URI}
+                    '''
+                }
+            }
+        }
+
+        stage('Push Image to Amazon ECR') {
+            steps {
+                sh '''
+                    aws ecr get-login-password \
+                        --region ${AWS_REGION} | \
+                        docker login \
+                        --username AWS \
+                        --password-stdin ${ECR_REGISTRY}
+
+                    docker push ${IMAGE_URI}
+                '''
+            }
+        }
+
+        stage('Update GitOps Manifest') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'github-token', variable: 'GITHUB_TOKEN')
+                ]) {
+                    sh '''
+                        set -eu
+
+                        git config user.name "jenkins"
+                        git config user.email "jenkins@users.noreply.github.com"
+
+                        git fetch origin main
+
+                        if [ "$(git rev-parse origin/main)" != "${GIT_COMMIT}" ]; then
+                            echo "Source branch has advanced. Refusing to deploy a stale build."
+                            exit 1
+                        fi
+
+                        git checkout -B main "${GIT_COMMIT}"
+
+                        sed -i "s|image: .*api-gateway:.*|image: ${IMAGE_URI}|" \
+                            k8s/gateway-deployment.yaml
+
+                        git add k8s/gateway-deployment.yaml
+
+                        git commit -m "Deploy api-gateway ${IMAGE_TAG}"
+
+                        GIT_PUSH_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/suralaaravind5-rgb/employee-management-devops.git"
+
+                        PUSHED=false
+
+                        for attempt in 1 2 3; do
+                            if git push "$GIT_PUSH_URL" HEAD:main; then
+                                PUSHED=true
+                                break
+                            fi
+
+                            git pull --rebase origin main
+                        done
+
+                        if [ "$PUSHED" != "true" ]; then
+                            echo "GitOps push failed."
+                            exit 1
+                        fi
+                    '''
+                }
+            }
+        }
+
+        stage('Verify ArgoCD Deployment') {
+            steps {
+                sh '''
+                    set -eu
+
+                    aws eks update-kubeconfig \
+                        --region ${AWS_REGION} \
+                        --name ${EKS_CLUSTER}
+
+                    echo "Waiting for ArgoCD to deploy ${IMAGE_URI}"
+
+                    for attempt in $(seq 1 36); do
+
+                        CURRENT_IMAGE=$(kubectl get deployment \
+                            ${K8S_DEPLOYMENT} \
+                            -n ${K8S_NAMESPACE} \
+                            -o jsonpath='{.spec.template.spec.containers[0].image}' \
+                            2>/dev/null || true)
+
+                        if [ "$CURRENT_IMAGE" = "${IMAGE_URI}" ]; then
+
+                            kubectl rollout status \
+                                deployment/${K8S_DEPLOYMENT} \
+                                -n ${K8S_NAMESPACE} \
+                                --timeout=300s
+
+                            echo "API Gateway deployed successfully."
+                            exit 0
+                        fi
+
+                        sleep 10
+                    done
+
+                    echo "ArgoCD deployment did not complete within the expected time."
+                    exit 1
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'API GATEWAY PIPELINE SUCCESSFUL!'
+        }
+
+        failure {
+            echo 'API GATEWAY PIPELINE FAILED!'
+        }
+
+        always {
+            echo 'API Gateway pipeline execution completed.'
+        }
+    }
+}
