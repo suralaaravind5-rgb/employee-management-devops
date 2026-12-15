@@ -23,7 +23,6 @@ pipeline {
         K8S_CONTAINER = 'department-service'
 
         GITOPS_MANIFEST = 'k8s/department-deployment.yaml'
-        GITHUB_REPOSITORY = 'https://github.com/suralaaravind5-rgb/employee-management-devops.git'
     }
 
     stages {
@@ -31,6 +30,7 @@ pipeline {
         stage('Checkout') {
             steps {
                 echo 'Department service source code checked out from GitHub.'
+
                 sh '''
                     echo "========== SOURCE CONTROL =========="
                     git branch --show-current
@@ -171,25 +171,19 @@ pipeline {
 
                         git config user.name "jenkins"
                         git config user.email "jenkins@users.noreply.github.com"
-
-                        # Ignore Linux executable permission changes
                         git config core.filemode false
 
                         echo "========== FETCH LATEST MAIN =========="
 
                         git fetch origin main
-
-                        # Start from the latest remote main branch
                         git checkout -B main origin/main
 
                         echo "========== VERIFY GITOPS MANIFEST =========="
 
                         if [ ! -f "${GITOPS_MANIFEST}" ]; then
-                            echo "ERROR: GitOps manifest not found: ${GITOPS_MANIFEST}"
+                            echo "ERROR: GitOps manifest not found"
                             exit 1
                         fi
-
-                        cat "${GITOPS_MANIFEST}"
 
                         echo "========== UPDATE DEPARTMENT IMAGE =========="
 
@@ -211,13 +205,34 @@ pipeline {
                             git commit -m "Deploy department-service ${IMAGE_TAG}"
                         fi
 
-                        echo "========== PREPARE GITHUB AUTHENTICATION =========="
+                        echo "========== CREATE TEMPORARY GITHUB AUTH HELPER =========="
 
-                        AUTH_HEADER=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\\n')
+                        ASKPASS_FILE="$(mktemp)"
 
-                        echo "========== PUSH GITOPS MANIFEST =========="
+                        trap 'rm -f "$ASKPASS_FILE"' EXIT
 
-                        git -c http.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main
+                        cat > "$ASKPASS_FILE" <<'ASKPASS'
+#!/bin/sh
+case "$1" in
+    *Username*)
+        printf '%s\\n' "x-access-token"
+        ;;
+    *Password*)
+        printf '%s\\n' "$GITHUB_TOKEN"
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+ASKPASS
+
+                        chmod 700 "$ASKPASS_FILE"
+
+                        echo "========== PUSH GITOPS MANIFEST TO GITHUB =========="
+
+                        GIT_ASKPASS="$ASKPASS_FILE" \
+                        GIT_TERMINAL_PROMPT=0 \
+                        git -c credential.helper= push origin HEAD:main
 
                         echo "GitOps manifest pushed successfully!"
                     '''
@@ -250,7 +265,7 @@ pipeline {
                             2>/dev/null || true)
 
                         echo "Expected image: ${EXPECTED_IMAGE}"
-                        echo "Current image:  ${DEPLOYMENT_IMAGE}"
+                        echo "Current image: ${DEPLOYMENT_IMAGE}"
 
                         if [ "$DEPLOYMENT_IMAGE" = "$EXPECTED_IMAGE" ]; then
                             echo "Expected image detected in Kubernetes!"
@@ -258,7 +273,7 @@ pipeline {
                         fi
 
                         if [ "$attempt" -eq 60 ]; then
-                            echo "ERROR: ArgoCD deployment did not update to expected image."
+                            echo "ERROR: Expected image was not detected."
                             exit 1
                         fi
 
@@ -285,7 +300,7 @@ pipeline {
 
                     echo "========== SERVICE STATUS =========="
 
-                    kubectl get service \
+                    kubectl get services \
                         -n ${K8S_NAMESPACE}
 
                     echo "========== RUNNING IMAGE =========="
@@ -304,11 +319,13 @@ pipeline {
 
     post {
         success {
-            echo 'DEPARTMENT SERVICE BUILD, TEST, SONARQUBE, SECURITY SCAN, ECR PUSH AND GITOPS DEPLOYMENT SUCCESSFUL!'
+            echo 'DEPARTMENT SERVICE PIPELINE COMPLETED SUCCESSFULLY!'
+            echo 'Build, tests, SonarQube, Trivy, ECR, GitOps and deployment verification passed.'
         }
 
         failure {
-            echo 'DEPARTMENT SERVICE PIPELINE FAILED! Check Jenkins Console Output.'
+            echo 'DEPARTMENT SERVICE PIPELINE FAILED!'
+            echo 'Check Jenkins Console Output for the failed stage.'
         }
 
         always {
@@ -316,3 +333,4 @@ pipeline {
         }
     }
 }
+
