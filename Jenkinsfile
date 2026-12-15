@@ -4,48 +4,57 @@ pipeline {
 
     options {
         timestamps()
+        disableConcurrentBuilds()
     }
 
     environment {
         JAVA_HOME = '/usr/lib/jvm/java-21-amazon-corretto.x86_64'
         PATH = "${JAVA_HOME}/bin:${PATH}"
 
-        IMAGE_NAME = 'employee-management'
-
         AWS_REGION = 'ap-southeast-2'
         AWS_ACCOUNT_ID = '314832971986'
 
         ECR_REGISTRY = '314832971986.dkr.ecr.ap-southeast-2.amazonaws.com'
-        ECR_REPOSITORY = 'employee-management'
+        ECR_REPOSITORY = 'department-service'
 
         EKS_CLUSTER = 'employee-management-eks'
         K8S_NAMESPACE = 'default'
-        K8S_DEPLOYMENT = 'employee-management'
-        K8S_CONTAINER = 'employee-management'
+        K8S_DEPLOYMENT = 'department-service'
+        K8S_CONTAINER = 'department-service'
     }
 
     stages {
 
         stage('Checkout') {
             steps {
-                echo 'Source code is available in Jenkins workspace'
+                echo 'Department Service source code checked out.'
+                sh 'git rev-parse HEAD'
             }
         }
 
         stage('Build and Test') {
             steps {
-                dir('employee-management') {
+                dir('department-service') {
                     sh 'chmod +x gradlew'
-                    sh './gradlew clean build --no-daemon --max-workers=1'
+
+                    sh '''
+                        ./gradlew clean build \
+                            --no-daemon \
+                            --max-workers=1
+                    '''
                 }
             }
         }
 
         stage('SonarQube Analysis') {
             steps {
-                dir('employee-management') {
+                dir('department-service') {
                     withSonarQubeEnv('SonarQube') {
-                        sh './gradlew sonar --no-daemon --max-workers=1'
+                        sh '''
+                            ./gradlew sonar \
+                                --no-daemon \
+                                --max-workers=1
+                        '''
                     }
                 }
             }
@@ -61,10 +70,10 @@ pipeline {
 
         stage('Docker Build') {
             steps {
-                dir('employee-management') {
+                dir('department-service') {
                     sh '''
                         docker build \
-                            -t ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER} .
+                            -t ${ECR_REGISTRY}/${ECR_REPOSITORY}:build-${BUILD_NUMBER} .
                     '''
                 }
             }
@@ -74,22 +83,18 @@ pipeline {
             steps {
                 withEnv(['TMPDIR=/var/cache/trivy-tmp']) {
                     sh '''
+                        set -eu
+
                         echo "Starting Trivy vulnerability scan..."
 
                         mkdir -p "$TMPDIR"
-
-                        if [ ! -w "$TMPDIR" ]; then
-                            echo "ERROR: Trivy temporary directory is not writable"
-                            exit 1
-                        fi
-
                         df -h "$TMPDIR"
 
                         trivy image \
                             --scanners vuln \
                             --severity HIGH,CRITICAL \
                             --exit-code 1 \
-                            ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
+                            ${ECR_REGISTRY}/${ECR_REPOSITORY}:build-${BUILD_NUMBER}
 
                         echo "Trivy scan completed successfully!"
                     '''
@@ -100,6 +105,8 @@ pipeline {
         stage('Push Image to Amazon ECR') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Logging in to Amazon ECR..."
 
                     aws ecr get-login-password \
@@ -108,49 +115,115 @@ pipeline {
                         --username AWS \
                         --password-stdin ${ECR_REGISTRY}
 
-                    echo "Pushing Docker image to ECR..."
+                    echo "Pushing Department Service image..."
 
                     docker push \
-                        ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
+                        ${ECR_REGISTRY}/${ECR_REPOSITORY}:build-${BUILD_NUMBER}
 
-                    echo "Image pushed successfully!"
+                    echo "ECR push successful!"
                 '''
             }
         }
 
-        stage('Deploy to Amazon EKS') {
+        stage('Update GitOps Manifest') {
+            steps {
+                withCredentials([
+                    string(
+                        credentialsId: 'YOUR_EXISTING_GITHUB_CREDENTIAL_ID',
+                        variable: 'GITHUB_TOKEN'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+
+                        echo "========== GITOPS UPDATE =========="
+
+                        cd "$WORKSPACE"
+
+                        # Prevent executable-bit changes from gradlew
+                        git config core.filemode false
+
+                        git config user.name "jenkins"
+                        git config user.email "jenkins@users.noreply.github.com"
+
+                        # Fetch latest GitHub main branch
+                        git fetch origin main
+
+                        git checkout -B main origin/main
+
+                        # Define new Docker image
+                        IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:build-${BUILD_NUMBER}"
+
+                        MANIFEST="k8s/department-deployment.yaml"
+
+                        # Verify manifest exists
+                        test -f "$MANIFEST"
+
+                        # Verify existing Department Service image entry
+                        if ! grep -Eq '^[[:space:]]*image:[[:space:]]*.*department-service:' "$MANIFEST"; then
+                            echo "ERROR: Department Service image entry not found!"
+                            exit 1
+                        fi
+
+                        # Update Kubernetes deployment manifest
+                        sed -E -i \
+                            "s|^([[:space:]]*image:[[:space:]]*).*department-service:.*|\\1${IMAGE_URI}|" \
+                            "$MANIFEST"
+
+                        # Verify updated image
+                        grep -F "$IMAGE_URI" "$MANIFEST"
+
+                        # Stage GitOps manifest
+                        git add "$MANIFEST"
+
+                        if ! git diff --cached --quiet; then
+
+                            git commit -m "Deploy department-service build-${BUILD_NUMBER}"
+
+                            # Authenticate using HTTP authorization header
+                            AUTH_HEADER=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\\n')
+
+                            # Push directly to GitHub main
+                            git -c http.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" \
+                                push origin HEAD:main
+
+                            unset AUTH_HEADER
+
+                            echo "GitOps manifest pushed successfully!"
+
+                        else
+                            echo "Manifest already contains the requested image."
+                        fi
+
+                        echo "========== GITOPS UPDATE COMPLETED =========="
+                    '''
+                }
+            }
+        }
+
+        stage('Verify ArgoCD Deployment') {
             steps {
                 sh '''
-                    echo "Updating kubeconfig..."
+                    set -eu
+
+                    echo "========== UPDATE EKS KUBECONFIG =========="
 
                     aws eks update-kubeconfig \
                         --region ${AWS_REGION} \
                         --name ${EKS_CLUSTER}
 
-                    echo "Checking EKS connection..."
+                    echo "========== VERIFY EKS CONNECTION =========="
 
-                    echo "Deploying new application image..."
+                    kubectl cluster-info
 
-                    kubectl set image \
-                        deployment/${K8S_DEPLOYMENT} \
-                        ${K8S_CONTAINER}=${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER} \
-                        -n ${K8S_NAMESPACE}
-
-                    echo "Waiting for Kubernetes rollout..."
+                    echo "========== WAIT FOR ARGOCD DEPLOYMENT =========="
 
                     kubectl rollout status \
                         deployment/${K8S_DEPLOYMENT} \
                         -n ${K8S_NAMESPACE} \
                         --timeout=300s
 
-                    echo "EKS deployment completed successfully!"
-                '''
-            }
-        }
-
-        stage('Verify Kubernetes Deployment') {
-            steps {
-                sh '''
                     echo "========== DEPLOYMENT STATUS =========="
 
                     kubectl get deployment ${K8S_DEPLOYMENT} \
@@ -164,16 +237,26 @@ pipeline {
 
                     echo "========== SERVICE STATUS =========="
 
-                    kubectl get service \
+                    kubectl get services \
                         -n ${K8S_NAMESPACE}
 
                     echo "========== RUNNING IMAGE =========="
 
-                    kubectl get deployment ${K8S_DEPLOYMENT} \
+                    ACTUAL_IMAGE=$(kubectl get deployment ${K8S_DEPLOYMENT} \
                         -n ${K8S_NAMESPACE} \
-                        -o jsonpath="{.spec.template.spec.containers[0].image}"
+                        -o jsonpath='{.spec.template.spec.containers[?(@.name=="department-service")].image}')
 
-                    echo ""
+                    echo "$ACTUAL_IMAGE"
+
+                    EXPECTED_IMAGE="${ECR_REGISTRY}/${ECR_REPOSITORY}:build-${BUILD_NUMBER}"
+
+                    if [ "$ACTUAL_IMAGE" != "$EXPECTED_IMAGE" ]; then
+                        echo "ERROR: Running image does not match expected image!"
+                        echo "Expected: $EXPECTED_IMAGE"
+                        exit 1
+                    fi
+
+                    echo "Department Service deployment verified successfully!"
                 '''
             }
         }
@@ -181,18 +264,29 @@ pipeline {
 
     post {
         success {
-            echo 'BUILD, SECURITY SCAN, ECR PUSH AND EKS DEPLOYMENT SUCCESSFUL!'
+            echo '''
+            ==========================================
+            DEPARTMENT SERVICE PIPELINE SUCCESSFUL!
+            BUILD
+            SONARQUBE QUALITY GATE
+            TRIVY SECURITY SCAN
+            AMAZON ECR PUSH
+            GITHUB GITOPS UPDATE
+            ARGOCD / EKS DEPLOYMENT VERIFICATION
+            ==========================================
+            '''
         }
 
         failure {
-            echo 'PIPELINE FAILED! Check Jenkins console output.'
+            echo 'DEPARTMENT SERVICE PIPELINE FAILED! Check Jenkins console output.'
         }
 
         always {
-            echo 'Pipeline execution completed.'
+            echo 'Department Service pipeline execution completed.'
         }
     }
 }
+
 
 
 
