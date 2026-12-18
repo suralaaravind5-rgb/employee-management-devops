@@ -1,0 +1,46 @@
+﻿apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: employee-management-frontend
+  labels:
+    app: employee-management-frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: employee-management-frontend
+  template:
+    metadata:
+      labels:
+        app: employee-management-frontend
+    spec:
+      containers:
+        - name: employee-management-frontend
+          image: 314832971986.dkr.ecr.ap-southeast-2.amazonaws.com/employee-management-frontend:4
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+          env:
+            - name: API_GATEWAY_URL
+              value: "http://api-gateway-service:8090"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            initialDelaySeconds: 20
+            periodSeconds: 20
