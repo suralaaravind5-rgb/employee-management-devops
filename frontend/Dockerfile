@@ -1,4 +1,4 @@
-﻿FROM node:22-alpine AS build
+FROM node:22-alpine AS build
 
 WORKDIR /app
 
@@ -10,18 +10,15 @@ RUN npm run build
 
 FROM nginx:1.28-alpine
 
-# Update Alpine packages and remove pinned Nginx packages
 RUN apk update && \
     apk upgrade --no-cache && \
     apk del nginx nginx-module-acme nginx-module-geoip nginx-module-image-filter nginx-module-njs nginx-module-xslt && \
     apk add --no-cache nginx && \
-    rm -rf /var/cache/apk/*
+    rm -rf /var/cache/apk/* /etc/nginx/templates /etc/nginx/conf.d && \
+    mkdir -p /etc/nginx/http.d
 
 COPY --from=build /app/dist /usr/share/nginx/html
-COPY nginx.conf /etc/nginx/templates/default.conf.template
-
-ENV API_GATEWAY_URL=http://api-gateway-service:8090
-ENV NGINX_ENVSUBST_FILTER=^API_GATEWAY_URL$
+COPY nginx.conf /etc/nginx/http.d/default.conf
 
 EXPOSE 80
 
