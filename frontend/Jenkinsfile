@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -12,6 +13,9 @@ pipeline {
         ECR_REPOSITORY = 'employee-management-frontend'
         ECR_REGISTRY = '314832971986.dkr.ecr.ap-southeast-2.amazonaws.com'
         IMAGE_NAME = 'employee-management-frontend'
+
+        GIT_REPOSITORY = 'https://github.com/suralaaravind5-rgb/employee-management-devops.git'
+        GIT_BRANCH = 'main'
     }
 
     stages {
@@ -45,9 +49,9 @@ pipeline {
                 dir('frontend') {
                     sh '''
                         set -e
+
                         docker build \
-                          -t ${IMAGE_NAME}:${BUILD_NUMBER} \
-                          -t ${IMAGE_NAME}:latest .
+                          -t ${IMAGE_NAME}:${BUILD_NUMBER} .
                     '''
                 }
             }
@@ -57,6 +61,7 @@ pipeline {
             steps {
                 sh '''
                     set -e
+
                     export TMPDIR=/var/cache/trivy-tmp
                     mkdir -p "$TMPDIR"
 
@@ -101,23 +106,93 @@ pipeline {
                     docker tag ${IMAGE_NAME}:${BUILD_NUMBER} \
                       ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
 
-                    docker tag ${IMAGE_NAME}:latest \
-                      ${ECR_REGISTRY}/${ECR_REPOSITORY}:latest
+                    docker push \
+                      ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
 
-                    docker push ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
-                    docker push ${ECR_REGISTRY}/${ECR_REPOSITORY}:latest
+                    echo "Image pushed successfully."
+                    echo "Image: ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}"
                 '''
+            }
+        }
+
+        stage('Update Kubernetes Manifest') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'github-token', variable: 'GITHUB_TOKEN')
+                ]) {
+                    sh '''
+                        set -e
+
+                        echo "Preparing GitOps deployment..."
+
+                        # Fetch the latest main branch
+                        git fetch origin main
+
+                        # Work from the latest GitHub main branch
+                        git checkout -B main origin/main
+
+                        # Update only the frontend image tag
+                        sed -E -i \
+                          "s#(image: ${ECR_REGISTRY}/${ECR_REPOSITORY}:)[^[:space:]]+#\\1${BUILD_NUMBER}#" \
+                          k8s/frontend-deployment.yaml
+
+                        # Verify the new image
+                        grep "${ECR_REPOSITORY}:${BUILD_NUMBER}" \
+                          k8s/frontend-deployment.yaml
+
+                        # Configure Git commit identity
+                        git config user.name "Jenkins CI"
+                        git config user.email "jenkins@localhost"
+
+                        # Stage only the frontend deployment manifest
+                        git add k8s/frontend-deployment.yaml
+
+                        if git diff --cached --quiet; then
+                            echo "No Kubernetes manifest changes detected."
+                            exit 0
+                        fi
+
+                        git commit -m "Deploy frontend image ${BUILD_NUMBER}"
+
+                        # Create temporary GitHub authentication helper
+                        cat > "$WORKSPACE/git-askpass.sh" <<'EOF'
+#!/bin/sh
+case "$1" in
+    *Username*) printf '%s\\n' "x-access-token" ;;
+    *Password*) printf '%s\\n' "$GITHUB_TOKEN" ;;
+esac
+EOF
+
+                        chmod 700 "$WORKSPACE/git-askpass.sh"
+
+                        # Push the updated GitOps manifest
+                        GIT_ASKPASS="$WORKSPACE/git-askpass.sh" \
+                        GIT_TERMINAL_PROMPT=0 \
+                        git push "$GIT_REPOSITORY" HEAD:main
+
+                        rm -f "$WORKSPACE/git-askpass.sh"
+
+                        echo "Kubernetes manifest pushed successfully."
+                    '''
+                }
             }
         }
     }
 
     post {
         success {
-            echo "Frontend Docker image successfully pushed to AWS ECR."
+            echo "Frontend CI/CD pipeline completed successfully."
+            echo "ECR image: ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}"
+            echo "ArgoCD will deploy the updated Kubernetes manifest."
         }
 
         failure {
             echo "Frontend pipeline failed. Check the failed stage logs."
         }
+
+        always {
+            echo "Frontend pipeline execution finished."
+        }
     }
 }
+
