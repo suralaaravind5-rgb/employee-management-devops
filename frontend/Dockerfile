@@ -10,8 +10,12 @@ RUN npm run build
 
 FROM nginx:1.28-alpine
 
-# Update Alpine packages to patched security versions
-RUN apk update && apk upgrade --no-cache && rm -rf /var/cache/apk/*
+# Update Alpine packages and remove pinned Nginx packages
+RUN apk update && \
+    apk upgrade --no-cache && \
+    apk del nginx nginx-module-acme nginx-module-geoip nginx-module-image-filter nginx-module-njs nginx-module-xslt && \
+    apk add --no-cache nginx && \
+    rm -rf /var/cache/apk/*
 
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/templates/default.conf.template
