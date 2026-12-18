@@ -1,0 +1,123 @@
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+    }
+
+    environment {
+        AWS_REGION = 'ap-southeast-2'
+        AWS_ACCOUNT_ID = '314832971986'
+        ECR_REPOSITORY = 'employee-management-frontend'
+        ECR_REGISTRY = '314832971986.dkr.ecr.ap-southeast-2.amazonaws.com'
+        IMAGE_NAME = 'employee-management-frontend'
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+                echo 'Frontend source code checked out.'
+            }
+        }
+
+        stage('Validate Frontend Files') {
+            steps {
+                dir('frontend') {
+                    sh '''
+                        set -e
+                        test -f package.json
+                        test -f index.html
+                        test -f Dockerfile
+                        test -f nginx.conf
+                        test -f src/main.jsx
+                        test -f src/App.jsx
+                        echo "Frontend source validation successful."
+                    '''
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                dir('frontend') {
+                    sh '''
+                        set -e
+                        docker build \
+                          -t ${IMAGE_NAME}:${BUILD_NUMBER} \
+                          -t ${IMAGE_NAME}:latest .
+                    '''
+                }
+            }
+        }
+
+        stage('Trivy Security Scan') {
+            steps {
+                sh '''
+                    set -e
+                    export TMPDIR=/var/cache/trivy-tmp
+                    mkdir -p "$TMPDIR"
+
+                    trivy image \
+                      --scanners vuln \
+                      --severity HIGH,CRITICAL \
+                      --exit-code 1 \
+                      ${IMAGE_NAME}:${BUILD_NUMBER}
+                '''
+            }
+        }
+
+        stage('Prepare ECR Repository') {
+            steps {
+                sh '''
+                    set -e
+
+                    if ! aws ecr describe-repositories \
+                      --repository-names ${ECR_REPOSITORY} \
+                      --region ${AWS_REGION} >/dev/null 2>&1; then
+
+                        aws ecr create-repository \
+                          --repository-name ${ECR_REPOSITORY} \
+                          --image-scanning-configuration scanOnPush=true \
+                          --region ${AWS_REGION}
+                    fi
+                '''
+            }
+        }
+
+        stage('Push Image to AWS ECR') {
+            steps {
+                sh '''
+                    set -e
+
+                    aws ecr get-login-password \
+                      --region ${AWS_REGION} |
+                      docker login \
+                      --username AWS \
+                      --password-stdin ${ECR_REGISTRY}
+
+                    docker tag ${IMAGE_NAME}:${BUILD_NUMBER} \
+                      ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
+
+                    docker tag ${IMAGE_NAME}:latest \
+                      ${ECR_REGISTRY}/${ECR_REPOSITORY}:latest
+
+                    docker push ${ECR_REGISTRY}/${ECR_REPOSITORY}:${BUILD_NUMBER}
+                    docker push ${ECR_REGISTRY}/${ECR_REPOSITORY}:latest
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Frontend Docker image successfully pushed to AWS ECR."
+        }
+
+        failure {
+            echo "Frontend pipeline failed. Check the failed stage logs."
+        }
+    }
+}

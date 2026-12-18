@@ -48,3 +48,5 @@ tfplan
 # Docker and environment files
 .env
 .env.*
+**/node_modules/
+**/dist/
