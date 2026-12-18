@@ -20,6 +20,9 @@ spec:
           imagePullPolicy: Always
           ports:
             - containerPort: 8081
+          env:
+            - name: DEPARTMENTSERVICE_URL
+              value: "http://department-service:8082"
           resources:
             requests:
               cpu: 250m
